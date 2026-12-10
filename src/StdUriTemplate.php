@@ -3,7 +3,6 @@ namespace StdUriTemplate;
 
 use InvalidArgumentException;
 use TypeError;
-use Exception;
 
 class StdUriTemplate {
 
@@ -319,38 +318,33 @@ class StdUriTemplate {
     }
 
     /**
-     * @param string $cp
+     * @param string $c
+     * @return bool
      */
-    private static function isSurrogate(string $cp) {
-        if (empty($cp)) {
-            return true;
+    private static function isReserved(string $c): bool {
+        switch ($c) {
+            case ':':
+            case '/':
+            case '?':
+            case '#':
+            case '[':
+            case ']':
+            case '@':
+            case '!':
+            case '$':
+            case '&':
+            case "'":
+            case '(':
+            case ')':
+            case '*':
+            case '+':
+            case ',':
+            case ';':
+            case '=':
+                return true;
+            default:
+                return false;
         }
-        $codePoint = mb_ord($cp, 'UTF-8');
-        return ($codePoint >= 0xD800 && $codePoint <= 0xDFFF);
-    }
-    
-    /**
-     * @param string $cp
-     */
-    private static function isIprivate(string $cp) {
-        if (empty($cp)) {
-            return false;
-        }
-        $codePoint = mb_ord($cp, 'UTF-8');
-        return (0xE000 <= $codePoint && $codePoint <= 0xF8FF);
-    }
-    
-    /**
-     * @param string $cp
-     */
-    private static function isUcschar(string $cp) {
-        if (empty($cp)) {
-            return false;
-        }
-        $codePoint = mb_ord($cp, 'UTF-8');
-        return (0xA0 <= $codePoint && $codePoint <= 0xD7FF)
-            || (0xF900 <= $codePoint && $codePoint <= 0xFDCF)
-            || (0xFDF0 <= $codePoint && $codePoint <= 0xFFEF);
     }
 
     /**
@@ -365,7 +359,6 @@ class StdUriTemplate {
         $charLen = mb_strlen($stringValue, 'UTF-8');
         $max = ($maxChar !== -1) ? min($maxChar, $charLen) : $charLen;
         $result .= '';
-        $reservedBuffer = null;
 
         if ($max > 0 && $prefix !== null) {
             $result .= $prefix;
@@ -374,37 +367,14 @@ class StdUriTemplate {
         for ($i = 0; $i < $max; $i++) {
             $character = mb_substr($stringValue, $i, 1, 'UTF-8');
 
-            if ($character === '%' && !$replaceReserved) {
-                $reservedBuffer = '';
-            }
-
             $toAppend = $character;
-            $codePoint = mb_ord($character, 'UTF-8');
-            if ($codePoint !== false && $codePoint > 0x7F || self::isSurrogate($character) || $replaceReserved || self::isUcschar($character) || self::isIprivate($character)) {
-                $toAppend = urlencode($toAppend);
+            if ($replaceReserved || !self::isReserved($character)) {
+                $toAppend = rawurlencode($toAppend);
             }
 
-            if ($reservedBuffer !== null) {
-                $reservedBuffer .= $toAppend;
-
-                if (strlen($reservedBuffer) === 3) {
-                    $isEncoded = false;
-                    try {
-                        $decoded = urldecode($reservedBuffer);
-                        $isEncoded = ($decoded !== $reservedBuffer);
-                    } catch (Exception $e) {
-                        // ignore
-                    }
-
-                    if ($isEncoded) {
-                        $result .= $reservedBuffer;
-                    } else {
-                        $result .= "%25";
-                        // only if !$replaceReserved
-                        $result .= substr($reservedBuffer, 1);
-                    }
-                    $reservedBuffer = null;
-                }
+            // the hex digits that follow are unreserved and get copied raw
+            if ($character === '%' && !$replaceReserved && $i + 2 < $max && ctype_xdigit(mb_substr($stringValue, $i + 1, 2, 'UTF-8'))) {
+                $result .= '%';
             } else {
                 if ($character === ' ') {
                     $result .= "%20";
@@ -414,11 +384,6 @@ class StdUriTemplate {
                     $result .= $toAppend;
                 }
             }
-        }
-
-        if ($reservedBuffer !== null) {
-            $result .= "%25";
-            $result .= substr($reservedBuffer, 1);
         }
     }
 
@@ -435,6 +400,9 @@ class StdUriTemplate {
      * @return bool
      */
     private static function isMap($value): bool {
+        if ($value instanceof \stdClass) {
+            return true;
+        }
         if (is_array($value)) {
             // https://stackoverflow.com/a/173479/7898052
             if (!function_exists('array_is_list')) {
@@ -481,7 +449,7 @@ class StdUriTemplate {
                     return false;
                 case 'LIST':
                 case 'MAP':
-                    return empty($value);
+                    return empty(array_filter((array)$value, fn($v) => $v !== null));
                 default:
                     return true;
             }
@@ -496,8 +464,7 @@ class StdUriTemplate {
         if (is_string($value) ||
             is_bool($value) ||
             is_int($value) ||
-            is_float($value) ||
-            is_double($value)) {
+            is_float($value)) {
             return true;
         }
         return false;
@@ -514,15 +481,15 @@ class StdUriTemplate {
             } else {
                 return "false";
             }
-        } else if (is_string($value) || is_int($value) || is_float($value) || is_double($value)) {
+        } else if (is_string($value) || is_int($value) || is_float($value)) {
             return (string)$value;
         } else {
-            throw new InvalidArgumentException("Illegal class passed as substitution: $value");
+            throw new InvalidArgumentException("Illegal class passed as substitution: " . gettype($value));
         }
     }
 
     /**
-     * @param string $operator
+     * @param string|null $operator
      * @param string $token
      * @param bool $composite
      * @param int $maxChar
@@ -532,8 +499,8 @@ class StdUriTemplate {
      * @param int $col
      * @return bool
      */
-    private static function expandToken(string $operator, string $token, bool $composite, int $maxChar, bool $firstToken, array $substitutions, string &$result, int $col): bool {
-        if (empty($token)) {
+    private static function expandToken(?string $operator, string $token, bool $composite, int $maxChar, bool $firstToken, array $substitutions, string &$result, int $col): bool {
+        if ($token === '') {
             throw new InvalidArgumentException("Found an empty token at col: $col");
         }
 
@@ -559,7 +526,7 @@ class StdUriTemplate {
                 self::addListValue($operator, $token, $value, $result, $maxChar, $composite);
                 break;
             case 'MAP':
-                self::addMapValue($operator, $token, $value, $result, $maxChar, $composite);
+                self::addMapValue($operator, $token, (array)$value, $result, $maxChar, $composite);
                 break;
         }
 
@@ -589,6 +556,9 @@ class StdUriTemplate {
     private static function addListValue(string $operator, string $token, array $value, string &$result, int $maxChar, bool $composite): bool {
         $first = true;
         foreach ($value as $v) {
+            if ($v === null) {
+                continue;
+            }
             if ($first) {
                 self::addValue($operator, $token, $v, $result, $maxChar);
                 $first = false;
@@ -619,13 +589,19 @@ class StdUriTemplate {
         if ($maxChar !== -1) {
             throw new InvalidArgumentException("Value trimming is not allowed on Maps");
         }
+        ksort($value, SORT_STRING);
         foreach ($value as $k => $v) {
+            if ($v === null) {
+                continue;
+            }
             if ($composite) {
                 if (!$first) {
                     self::addSeparator($operator, $result);
                 }
                 self::addValueElement($operator, $token, (string)$k, $result, $maxChar);
-                $result .= '=';
+                if ($operator !== 'SEMICOLON' || self::convertNativeTypes($v) !== '') {
+                    $result .= '=';
+                }
             } else {
                 if ($first) {
                     self::addValue($operator, $token, (string)$k, $result, $maxChar);
